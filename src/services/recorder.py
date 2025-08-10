@@ -1,14 +1,12 @@
 from typing import Literal
 from pathlib import Path
 from time import time
-
 from pynput import mouse, keyboard
-from pynput.keyboard import Key
+from pynput.keyboard import Key, KeyCode
+
+from utils.keys import keyparser
 
 
-MAX_TIME_TO_DOUBLE_CLICK = 0.3
-
-STATES_TYPE = Literal['stopped', 'hotkey', 'typing', 'command', 'waiting']
 ACTION_TYPES = Literal[
     'increment',
     'click',
@@ -18,29 +16,13 @@ ACTION_TYPES = Literal[
     'typewrite'
 ]
 
-def parse_button(button: str):
-    if button == 'Button.left':
-        return mouse.Button.left
-    elif button == 'Button.right':
-        return mouse.Button.right
-    elif button == 'Button.middle':
-        return mouse.Button.middle
-    else:
-        raise ValueError("Unknown mouse button: '{button}' ")
-
-def parse_key(key: str):
-    if key.startswith('Key.'):
-        return eval(f'keyboard.Key.{key.removeprefix('Key.')}')
-    elif key.startswith("'\\x"):
-        index = int(key.removeprefix("'\\x").removesuffix("'"), 16) - 1
-        letter = chr(ord('a') + index)
-        return letter
-    elif key.startswith("'"):
-        return key[1]
-    elif len(key) == 1:
-        return key
-    else:
-        raise ValueError(f"Unknown mouse key: '{key}' ")
+WAIT_CONSTANT = 1 # 1 second
+MOD_KEYS = [
+    Key.shift, Key.shift_l, Key.shift_r,
+    Key.ctrl, Key.ctrl_l, Key.ctrl_r,
+    Key.alt, Key.alt_l, Key.alt_r,
+    Key.caps_lock,
+]
 
 def delta_time():
     """Return the time passed until last call of delta_time"""
@@ -61,117 +43,146 @@ class Action():
     def __str__(self):
         return f'{self.name};{round(self.time, 2)};{";".join(map(str,self.args))}'
 
+
 class Recorder():
+    @staticmethod
+    def with_parsed_key(method):
+        """Recives the key from pynput and convert to str or Key that reused
+        It handles the cases when a modifier as ctrl return caracters as hex
+        code like: <ctrl>+a return <ctrl> than '\\x01'"""
+        def wrapper(self, key):
+            pkey = keyparser(key)
+            if pkey is None:
+                print(key)
+            return method(self, pkey)
+        return wrapper
+
     def __init__(self, file: Path) -> None:
-        self.state: STATES_TYPE = 'stopped'
         self.file = file
-        self.commands = list()
-        self.type_list = list()
-        self.queue = list()
-        self.keyboard_listener = keyboard.Listener(
+        self.__state: int = 0
+        self.__keylist = list()
+        self.__queue: list[Action] = list()
+        self.__keyboard_listener = keyboard.Listener(
             on_press=self.__on_press,
             on_release=self.__on_release
         )
-        self.mouse_listener = mouse.Listener(on_click=self.__on_click)
+        self.__mouse_listener = mouse.Listener(on_click=self.__on_click)
 
     def start(self):
-        self.state = 'hotkey'
-        self.queue = list() 
-        self.time_generator = delta_time()
-        self.mouse_listener.start()
-        self.keyboard_listener.start()
+        self.__state: int = 0
+        self.__keylist = list()
+        self.__queue: list[Action] = list()
+        self.__time_generator = delta_time()
+        self.__mouse_listener.start()
+        self.__keyboard_listener.start()
 
     def stop(self):
-        self.mouse_listener.stop()
-        self.keyboard_listener.stop()
-        self.time_generator.close()
-        self.state = 'stopped'
-        if self.queue[-1].name == 'click':
-            self.queue.pop() # remove last click: (click to stop)
-            self.queue.pop()
+        self.__mouse_listener.stop()
+        self.__keyboard_listener.stop()
+        self.__time_generator.close()
+        self.__write_on_file()
+    
+    def __write_on_file(self):
+        if self.__queue[-1].name == 'click':
+            self.__queue.pop() # remove last click: (click to stop)
+            self.__queue.pop()
         with self.file.open('w') as file:
-            print(*self.queue, sep='\n', file=file)
+            wait_count = 0
+            for action in self.__queue:
+                # merge waiting times
+                if action.name == 'wait':
+                    wait_count += 1
+                    continue
+                if wait_count > 0:
+                    wait_merge = Action('wait', wait_count*WAIT_CONSTANT)
+                    wait_count = 0
+                    print(wait_merge, file=file)
+                print(action, file=file)
+            # if file end in a wait
+            if wait_count > 0:
+                wait_merge = Action('wait', wait_count*WAIT_CONSTANT)
+                wait_count = 0
+                print(wait_merge, file=file)
 
-    def __on_click(self, x, y, button, state):
-        if self.state == 'waiting':
-            self.__add_sleep()
-            self.state = 'hotkey'
-        if self.state == 'typing':
-            if self.type_list:
-                self.__add_typewrite()
-            self.state = 'hotkey'
-
-        self.__add_click(x, y, button, state)
-
+    @with_parsed_key
     def __on_press(self, key):
-        key = parse_key(str(key))
-        if self.state == 'waiting':
-            self.__add_sleep()
-            self.state = 'hotkey'
-        if self.state == 'typing':
-            if key == Key.backspace:
-                if self.type_list:
-                    self.type_list.pop()
-                else:
-                    self.__add_typewrite()
-                    self.__add_key(key, 'True')
-            elif type(key) is str or key == Key.space: # se for um caracter
-                if key == Key.space:
-                    key = ' '
-                self.type_list.append(key)
-            else:
-                self.__add_typewrite()
-                self.__add_key(key, 'True')
+        if self.__state < 0:
+            if key == ' ': # Key.space if easier to play later then ' '
+                key = Key.space
+            if key not in self.__keylist:
+                self.__keylist.append(key)
+            self.__command(self.__keylist)
+            self.__state -= 1
             return
-        if self.state == 'hotkey':
-            if key == 't':
-                self.state = 'typing'
+        if type(key) is str:
+            self.__keylist.append(key)
+            self.__state += 1
+            return
+        if self.__state > 0:
+            if key is Key.backspace:
+                self.__keylist.pop()
+                self.__state -= 1
                 return
-            if type(key) is not str:
-                self.state = 'command'
-        if self.state == 'command':
-            if key not in self.commands:
-                self.commands.append(key)
+            self.__typewrite(self.__keylist)
+            self.__keylist.clear()
+            self.__state = 0
+        # recorder commands
+        if key == Key.insert:
+            self.__increment()
+            return
+        if key == Key.pause:
+            self.__pause()
+            return
+        self.__keylist.append(key)
+        self.__command(self.__keylist)
+        self.__state = -1
 
+    @with_parsed_key
     def __on_release(self, key):
-        key = parse_key(str(key))
-        if self.state == 'typing':
-            if type(key) is str or key == Key.space:
+        if self.__state < 0:
+            if key == ' ':
+                key = Key.space
+            if key in MOD_KEYS:
+                self.__keylist.clear()
+                self.__state = 0
                 return
-            self.__add_typewrite()
-            self.__add_key(key, 'False')
-            if key == Key.esc:
-                self.state = 'hotkey'
-            return
-        if self.state == 'hotkey':
-            if key == 'i':
-                self.__add_increment()
-                return
-            if key == 'w':
-                self.state = 'waiting'
-                self.__timer() # reset timer
-                return
-        if self.state == 'command':
-            self.__add_command()
-            self.commands.remove(key)
-            if len(self.commands) == 0:
-                self.state = 'hotkey'
+            try:
+                self.__keylist.remove(key)
+                self.__state += 1
+            except ValueError:
+                pass
+
+    def __on_click(self, x: int, y: int, button: mouse.Button, pressed: bool):
+        if self.__state > 0:
+            self.__typewrite(self.__keylist)
+            self.__keylist = list()
+            self.__state = 0
+        self.__click(x, y, button, pressed)
+
+    def __command(self, command_list) -> None:
+        """Add commmand to queue"""
+        action = Action('command', self.__timer(), *command_list)
+        self.__queue.append(action)
+
+    def __increment(self):
+        """Add increment to queue"""
+        action = Action('increment', self.__timer())
+        self.__queue.append(action)
+
+    def __pause(self):
+        """Add pause to queue"""
+        action = Action('wait', WAIT_CONSTANT)
+        self.__queue.append(action)
+
+    def __typewrite(self, text: list[str]) -> None:
+        """Add typewrite to queue"""
+        action = Action('typewrite', self.__timer(), ''.join(text))
+        self.__queue.append(action)
+
+    def __click(self, x, y, button, state):
+        """Add click to queue"""
+        action = Action('click', self.__timer(), x, y, button, state)
+        self.__queue.append(action)
 
     def __timer(self):
-        return next(self.time_generator)
-    def __add_increment(self):
-        self.queue.append(Action('increment', self.__timer()))
-    def __add_key(self, key, state):
-        self.queue.append(Action('key', self.__timer(), key, state))
-    def __add_typewrite(self):
-        if len(self.type_list) == 0:
-            return
-        text = ''.join(map(str, self.type_list))
-        self.type_list.clear()
-        self.queue.append(Action('typewrite', self.__timer(), text))
-    def __add_command(self):
-        self.queue.append(Action('command', self.__timer(), *self.commands))
-    def __add_click(self, x, y, button, state):
-        self.queue.append(Action('click', self.__timer(), x, y, button, state))
-    def __add_sleep(self):
-        self.queue.append(Action('wait', self.__timer()))
+        return next(self.__time_generator)
